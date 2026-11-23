@@ -1,4 +1,4 @@
-name: Build AdobeLiveStream.exe
+name: Build Windows programs
 
 on:
   workflow_dispatch:
@@ -15,12 +15,21 @@ jobs:
           python-version: "3.11"
 
       - name: Install tools
-        run: pip install numpy opencv-python "qrcode[pil]" pyinstaller
+        run: pip install numpy opencv-python "qrcode[pil]" mss pyinstaller
 
-      - name: Build exe
+      - name: Build screen-capture program (no plugin needed)
+        run: pyinstaller --onefile --name AdobeLiveCapture viewer_capture.py
+
+      - name: Build plugin-mode program (needs the Adobe plugin)
         run: pyinstaller --onefile --name AdobeLiveStream viewer_server.py
 
-      - name: Save the exe so you can download it
+      - name: Save the capture program
+        uses: actions/upload-artifact@v4
+        with:
+          name: AdobeLiveCapture
+          path: dist/AdobeLiveCapture.exe
+
+      - name: Save the plugin-mode program
         uses: actions/upload-artifact@v4
         with:
           name: AdobeLiveStream
