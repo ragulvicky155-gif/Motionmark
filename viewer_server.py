@@ -10,13 +10,15 @@ A QR code opens on your PC. Scan it with your phone camera (same Wi-Fi).
 No app is needed on the phone, it opens in the normal browser.
 
 No internet is needed, only the same local network.
-Windows only (reads shared memory "AdobeLivePreview").
+Works on Windows and Mac (reads shared memory "AdobeLivePreview").
 """
+import base64
 import io
 import mmap
 import random
 import socket
 import struct
+import sys
 import threading
 import time
 import webbrowser
@@ -40,6 +42,16 @@ TARGET_FPS = 30
 
 PIN = "%04d" % random.randint(0, 9999)   # new PIN every time the program starts
 
+def _make_placeholder():
+    img = np.zeros((360, 640, 3), dtype=np.uint8)
+    cv2.putText(img, "Connected. Waiting for video...", (40, 190),
+                cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+    ok, jpg = cv2.imencode(".jpg", img)
+    return jpg.tobytes()
+
+
+PLACEHOLDER = _make_placeholder()
+
 latest = {"jpg": None, "n": 0}
 cond = threading.Condition()
 
@@ -51,6 +63,21 @@ img{width:100%;height:100%;object-fit:contain}</style></head>
 <body><img src="/stream?pin=__PIN__"></body></html>"""
 
 
+def open_shared_memory():
+    """Windows: named file mapping. Mac/Linux: POSIX shared memory."""
+    if sys.platform == "win32":
+        return mmap.mmap(-1, TOTAL, tagname=NAME, access=mmap.ACCESS_READ)
+    from multiprocessing import shared_memory, resource_tracker
+    shm = shared_memory.SharedMemory(name=NAME, create=False)
+    try:
+        # stop Python from deleting the plugin's memory when this program closes
+        resource_tracker.unregister(shm._name, "shared_memory")
+    except Exception:
+        pass
+    open_shared_memory.keep = shm   # keep a reference so it stays open
+    return shm.buf
+
+
 def reader():
     mm = None
     last_seq = -1
@@ -58,7 +85,7 @@ def reader():
     while True:
         if mm is None:
             try:
-                mm = mmap.mmap(-1, TOTAL, tagname=NAME, access=mmap.ACCESS_READ)
+                mm = open_shared_memory()
             except Exception:
                 time.sleep(0.3)
                 continue
@@ -105,18 +132,17 @@ class Handler(BaseHTTPRequestHandler):
         pin = parse_qs(url.query).get("pin", [""])[0]
         local = self.client_address[0] in ("127.0.0.1", "::1")
 
-        # QR pages are only available on the PC itself
+        # QR page is only available on the PC itself
         if url.path == "/qr" and local:
             addr = f"http://{local_ip()}:{PORT}/?pin={PIN}"
+            buf = io.BytesIO()
+            qrcode.make(addr).save(buf, format="PNG")
+            b64 = base64.b64encode(buf.getvalue()).decode()
             html = (f"<body style='background:#111;color:#fff;font-family:sans-serif;"
                     f"text-align:center'><h2>Scan with your phone camera</h2>"
-                    f"<img src='/qrimg' width=320><p>or type: {addr}</p>"
-                    f"<p>PIN: <b>{PIN}</b></p></body>")
+                    f"<img src='data:image/png;base64,{b64}' width=320>"
+                    f"<p>or type on your phone:<br><b>{addr}</b></p></body>")
             return self._send(200, "text/html", html.encode())
-        if url.path == "/qrimg" and local:
-            buf = io.BytesIO()
-            qrcode.make(f"http://{local_ip()}:{PORT}/?pin={PIN}").save(buf, format="PNG")
-            return self._send(200, "image/png", buf.getvalue())
 
         if pin != PIN:
             return self._send(403, "text/plain", b"Wrong or missing PIN. Scan the QR code on the PC.")
@@ -127,13 +153,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             seen = -1
+            print("Phone connected to the stream.")
             try:
                 while True:
                     with cond:
-                        cond.wait_for(lambda: latest["n"] != seen, timeout=5)
+                        cond.wait_for(lambda: latest["n"] != seen, timeout=2)
                         jpg, seen = latest["jpg"], latest["n"]
                     if jpg is None:
-                        continue
+                        jpg = PLACEHOLDER
                     self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n")
                     self.wfile.write(b"Content-Length: %d\r\n\r\n" % len(jpg))
                     self.wfile.write(jpg)
@@ -144,15 +171,29 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, "text/html", PAGE.replace("__PIN__", PIN).encode())
 
 
+_ip_cache = None
+
+
 def local_ip():
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("10.255.255.255", 1))   # no data is sent; just finds your Wi-Fi address
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        return socket.gethostbyname(socket.gethostname())
+    """Find this computer's Wi-Fi/LAN address. No internet or DNS needed."""
+    global _ip_cache
+    if _ip_cache:
+        return _ip_cache
+    ip = "127.0.0.1"
+    for target in ("10.255.255.255", "192.168.1.1", "172.16.0.1", "8.8.8.8"):
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(1)
+            sock.connect((target, 1))      # UDP: sends nothing, just picks the network
+            found = sock.getsockname()[0]
+            sock.close()
+            if not found.startswith("127."):
+                ip = found
+                break
+        except Exception:
+            pass
+    _ip_cache = ip
+    return ip
 
 
 if __name__ == "__main__":
@@ -163,5 +204,5 @@ if __name__ == "__main__":
     print(f" Or open: http://{local_ip()}:{PORT}/?pin={PIN}")
     print(" Press Ctrl+C here to stop.")
     print("=" * 56)
-    threading.Timer(1.0, lambda: webbrowser.open(f"http://localhost:{PORT}/qr")).start()
+    threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{PORT}/qr")).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
